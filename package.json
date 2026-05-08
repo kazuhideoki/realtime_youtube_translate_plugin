@@ -1,0 +1,10 @@
+{
+  "name": "realtime-youtube-translate-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server/session-server.mjs",
+    "check": "node --check server/session-server.mjs && node --check extension/background.js && node --check extension/offscreen.js && node --check extension/content.js"
+  }
+}
