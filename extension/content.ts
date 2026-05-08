@@ -1,4 +1,40 @@
 (() => {
+  type StatusKind = "status" | "error" | "stopped";
+
+  type ContentMessage =
+    | { type: "YT_TRANSLATE_PING" }
+    | { type: "YT_TRANSLATE_STATUS"; kind: StatusKind; text: string }
+    | { type: "YT_TRANSLATE_TRANSCRIPT_DELTA"; delta: string }
+    | { type: "YT_TRANSLATE_TOGGLE" };
+
+  type TranslationAnswerResponse = {
+    ok: boolean;
+    error?: string;
+    answerSdp?: string;
+  };
+
+  type CurrentSession = {
+    pc: RTCPeerConnection;
+    outputAudio: HTMLAudioElement;
+    capturedStream: MediaStream;
+    video: HTMLVideoElement;
+    previousMuted: boolean;
+    previousVolume: number;
+  };
+
+  type RealtimeEvent = {
+    type?: string;
+    delta?: string;
+    error?: {
+      message?: string;
+    };
+  };
+
+  function requireElement<T extends Element>(element: T | null, description: string): T {
+    if (!element) throw new Error(`${description} was not found`);
+    return element;
+  }
+
   if (window.__ytRealtimeTranslateMvpLoaded) return;
   window.__ytRealtimeTranslateMvpLoaded = true;
 
@@ -109,20 +145,24 @@
 
   document.documentElement.append(style, overlay);
 
-  const statusEl = overlay.querySelector(".yt-rt-status");
-  const textEl = overlay.querySelector(".yt-rt-text");
-  const toggleButton = overlay.querySelector(".yt-rt-toggle");
+  const statusEl = requireElement(overlay.querySelector<HTMLElement>(".yt-rt-status"), "status element");
+  const textEl = requireElement(overlay.querySelector<HTMLElement>(".yt-rt-text"), "text element");
+  const toggleButton = requireElement(
+    overlay.querySelector<HTMLButtonElement>(".yt-rt-toggle"),
+    "toggle button",
+  );
+
   let transcript = "";
-  let hideTimer = null;
+  let hideTimer: number | null = null;
   let running = false;
   let busy = false;
-  let currentSession = null;
+  let currentSession: CurrentSession | null = null;
 
   toggleButton.addEventListener("click", () => {
     void toggleTranslation();
   });
 
-  async function toggleTranslation() {
+  async function toggleTranslation(): Promise<boolean | undefined> {
     if (busy) return;
     busy = true;
     toggleButton.disabled = true;
@@ -134,7 +174,7 @@
         await startElementCapture();
       }
     } catch (error) {
-      failElementCapture(error.message);
+      failElementCapture(errorMessage(error));
     } finally {
       busy = false;
       toggleButton.disabled = false;
@@ -144,7 +184,7 @@
     return running;
   }
 
-  chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener((message: ContentMessage, sender, sendResponse) => {
     if (message.type === "YT_TRANSLATE_PING") {
       sendResponse({ ok: true });
       return true;
@@ -166,8 +206,9 @@
       void toggleTranslation()
         .then((isRunning) => sendResponse({ ok: true, running: Boolean(isRunning) }))
         .catch((error) => {
-          setStatus("error", error.message);
-          sendResponse({ ok: false, error: error.message, running: false });
+          const message = errorMessage(error);
+          setStatus("error", message);
+          sendResponse({ ok: false, error: message, running: false });
         });
       return true;
     }
@@ -200,7 +241,6 @@
     const pc = new RTCPeerConnection();
     const outputAudio = new Audio();
     outputAudio.autoplay = true;
-    outputAudio.playsInline = true;
 
     currentSession = {
       pc,
@@ -211,7 +251,7 @@
       previousVolume,
     };
 
-    audioTracks.forEach((track) => pc.addTrack(track, capturedStream));
+    audioTracks.forEach((track: MediaStreamTrack) => pc.addTrack(track, capturedStream));
 
     pc.ontrack = (event) => {
       outputAudio.srcObject = event.streams[0];
@@ -234,10 +274,10 @@
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
 
-    const response = await chrome.runtime.sendMessage({
+    const response = (await chrome.runtime.sendMessage({
       type: "CREATE_TRANSLATION_ANSWER",
       offerSdp: offer.sdp,
-    });
+    })) as TranslationAnswerResponse | undefined;
     if (!response?.ok) throw new Error(response?.error ?? "OpenAI SDP exchange failed");
 
     await pc.setRemoteDescription({ type: "answer", sdp: response.answerSdp });
@@ -245,7 +285,7 @@
     updateToggleLabel();
   }
 
-  function stopElementCapture(reason) {
+  function stopElementCapture(reason?: string) {
     if (!currentSession) {
       running = false;
       setStatus("stopped", reason ?? "停止しました");
@@ -257,7 +297,7 @@
     setStatus("stopped", reason ?? "停止しました");
   }
 
-  function failElementCapture(message) {
+  function failElementCapture(message: string) {
     cleanupCurrentSession();
     running = false;
     setStatus("error", message);
@@ -275,8 +315,8 @@
     session.video.volume = session.previousVolume;
   }
 
-  function handleRealtimeEvent(rawEvent) {
-    let event;
+  function handleRealtimeEvent(rawEvent: string) {
+    let event: RealtimeEvent;
     try {
       event = JSON.parse(rawEvent);
     } catch {
@@ -293,7 +333,7 @@
     }
   }
 
-  function setStatus(kind, text) {
+  function setStatus(kind: StatusKind, text: string) {
     overlay.dataset.kind = kind;
     statusEl.textContent = text;
     overlay.classList.add("yt-rt-visible");
@@ -316,7 +356,7 @@
     updateToggleLabel();
   }
 
-  function appendTranscript(delta) {
+  function appendTranscript(delta: string) {
     clearHideTimer();
     running = true;
     overlay.dataset.kind = "status";
@@ -343,5 +383,9 @@
   function updateToggleLabel() {
     if (busy) return;
     toggleButton.textContent = running ? "翻訳停止" : "翻訳開始";
+  }
+
+  function errorMessage(error: unknown): string {
+    return error instanceof Error ? error.message : String(error);
   }
 })();

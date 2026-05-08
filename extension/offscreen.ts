@@ -1,18 +1,64 @@
-let activeSession = null;
+(() => {
+type StartTranslationMessage = {
+  target: "offscreen";
+  type: "START_TRANSLATION";
+  tabId: number;
+  streamId: string;
+  sessionEndpoint: string;
+  targetLanguage: string;
+};
 
-chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+type StopTranslationMessage = {
+  target: "offscreen";
+  type: "STOP_TRANSLATION";
+  tabId: number;
+  reason?: string;
+};
+
+type OffscreenMessage = StartTranslationMessage | StopTranslationMessage;
+
+type ActiveSession = {
+  tabId: number;
+  pc: RTCPeerConnection | null;
+  sourceStream: MediaStream | null;
+  audioElement: HTMLAudioElement;
+  transcript: string;
+  stopped: boolean;
+};
+
+type RealtimeEvent = {
+  type?: string;
+  delta?: string;
+  error?: unknown;
+};
+
+type SessionServerResponse = {
+  value?: string;
+  error?: string;
+};
+
+type BackgroundMessage =
+  | { type: "ERROR"; tabId: number; error: string }
+  | { type: "TRANSCRIPT_DELTA"; tabId: number; delta: string }
+  | { type: "STOPPED"; tabId: number; reason: string }
+  | { type: "STATUS"; tabId: number; text: string };
+
+let activeSession: ActiveSession | null = null;
+
+chrome.runtime.onMessage.addListener((message: OffscreenMessage, sender, sendResponse) => {
   if (!message || message.target !== "offscreen") return false;
 
   if (message.type === "START_TRANSLATION") {
     void startTranslation(message)
       .then(() => sendResponse({ ok: true }))
       .catch((error) => {
+        const messageText = errorMessage(error);
         void sendToBackground({
           type: "ERROR",
           tabId: message.tabId,
-          error: error.message,
+          error: messageText,
         });
-        sendResponse({ ok: false, error: error.message });
+        sendResponse({ ok: false, error: messageText });
       });
     return true;
   }
@@ -26,10 +72,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-async function startTranslation(config) {
+async function startTranslation(config: StartTranslationMessage) {
   stopTranslation("新しい翻訳を開始します");
 
-  const session = {
+  const session: ActiveSession = {
     tabId: config.tabId,
     pc: null,
     sourceStream: null,
@@ -46,7 +92,7 @@ async function startTranslation(config) {
         chromeMediaSource: "tab",
         chromeMediaSourceId: config.streamId,
       },
-    },
+    } as MediaTrackConstraints,
     video: false,
   });
 
@@ -57,15 +103,16 @@ async function startTranslation(config) {
   );
 
   await sendStatus(config.tabId, "WebRTC を接続しています");
-  session.pc = new RTCPeerConnection();
+  const pc = new RTCPeerConnection();
+  session.pc = pc;
 
   const [audioTrack] = session.sourceStream.getAudioTracks();
   if (!audioTrack) throw new Error("Captured tab stream has no audio track");
-  session.pc.addTrack(audioTrack, session.sourceStream);
+  pc.addTrack(audioTrack, session.sourceStream);
 
   session.audioElement.autoplay = true;
   session.audioElement.volume = 1;
-  session.pc.ontrack = ({ streams }) => {
+  pc.ontrack = ({ streams }: RTCTrackEvent) => {
     session.audioElement.srcObject = streams[0];
     void session.audioElement.play().catch((error) => {
       void sendToBackground({
@@ -76,8 +123,8 @@ async function startTranslation(config) {
     });
   };
 
-  session.pc.onconnectionstatechange = () => {
-    const state = session.pc?.connectionState;
+  pc.onconnectionstatechange = () => {
+    const state = pc.connectionState;
     if (state) void sendStatus(config.tabId, `WebRTC: ${state}`);
     if (state === "failed" || state === "disconnected") {
       void sendToBackground({
@@ -88,11 +135,11 @@ async function startTranslation(config) {
     }
   };
 
-  const events = session.pc.createDataChannel("oai-events");
-  events.onmessage = ({ data }) => handleRealtimeEvent(config.tabId, data);
+  const events = pc.createDataChannel("oai-events");
+  events.onmessage = ({ data }: MessageEvent<string>) => handleRealtimeEvent(config.tabId, data);
 
-  const offer = await session.pc.createOffer();
-  await session.pc.setLocalDescription(offer);
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
 
   const sdpResponse = await fetch(
     "https://api.openai.com/v1/realtime/translations/calls",
@@ -110,7 +157,7 @@ async function startTranslation(config) {
     throw new Error(`OpenAI WebRTC call failed: ${await sdpResponse.text()}`);
   }
 
-  await session.pc.setRemoteDescription({
+  await pc.setRemoteDescription({
     type: "answer",
     sdp: await sdpResponse.text(),
   });
@@ -118,8 +165,8 @@ async function startTranslation(config) {
   await sendStatus(config.tabId, "翻訳音声を再生中");
 }
 
-function handleRealtimeEvent(tabId, data) {
-  let event;
+function handleRealtimeEvent(tabId: number, data: string) {
+  let event: RealtimeEvent;
   try {
     event = JSON.parse(data);
   } catch {
@@ -144,7 +191,7 @@ function handleRealtimeEvent(tabId, data) {
   }
 }
 
-async function fetchClientSecret(sessionEndpoint, targetLanguage) {
+async function fetchClientSecret(sessionEndpoint: string, targetLanguage: string) {
   const response = await fetch(sessionEndpoint, {
     method: "POST",
     headers: {
@@ -153,7 +200,7 @@ async function fetchClientSecret(sessionEndpoint, targetLanguage) {
     body: JSON.stringify({ targetLanguage }),
   });
 
-  const body = await response.json().catch(() => ({}));
+  const body = (await response.json().catch(() => ({}))) as SessionServerResponse;
   if (!response.ok) {
     throw new Error(body.error ?? `Session server failed: ${response.status}`);
   }
@@ -165,7 +212,7 @@ async function fetchClientSecret(sessionEndpoint, targetLanguage) {
   return body.value;
 }
 
-function stopTranslation(reason) {
+function stopTranslation(reason: string) {
   if (!activeSession) return;
   const session = activeSession;
   activeSession = null;
@@ -185,7 +232,7 @@ function stopTranslation(reason) {
   });
 }
 
-async function sendStatus(tabId, text) {
+async function sendStatus(tabId: number, text: string) {
   await sendToBackground({
     type: "STATUS",
     tabId,
@@ -193,9 +240,14 @@ async function sendStatus(tabId, text) {
   });
 }
 
-async function sendToBackground(message) {
+async function sendToBackground(message: BackgroundMessage) {
   await chrome.runtime.sendMessage({
     source: "offscreen",
     ...message,
   });
 }
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+})();

@@ -1,3 +1,5 @@
 .env
 .codex
 AGENTS.override.md
+node_modules/
+dist/

@@ -1,9 +1,52 @@
+(() => {
 const OFFSCREEN_DOCUMENT_PATH = "offscreen.html";
 const SESSION_ENDPOINT = "http://127.0.0.1:8787/session";
 const TARGET_LANGUAGE = "ja";
 
-const sessionsByTab = new Map();
-let creatingOffscreenDocument = null;
+type ExtensionResponse = {
+  ok: boolean;
+  error?: string;
+  running?: boolean;
+  answerSdp?: string;
+};
+
+type RuntimeMessage =
+  | {
+      type: "CREATE_TRANSLATION_ANSWER";
+      offerSdp?: string;
+    }
+  | {
+      source: "offscreen";
+      type: "STATUS";
+      tabId: number;
+      text: string;
+    }
+  | {
+      source: "offscreen";
+      type: "TRANSCRIPT_DELTA";
+      tabId: number;
+      delta: string;
+    }
+  | {
+      source: "offscreen";
+      type: "ERROR";
+      tabId: number;
+      error: string;
+    }
+  | {
+      source: "offscreen";
+      type: "STOPPED";
+      tabId: number;
+      reason?: string;
+    };
+
+type SessionInfo = {
+  startedAt: number;
+  title: string;
+};
+
+const sessionsByTab = new Map<number, SessionInfo>();
+let creatingOffscreenDocument: Promise<void> | null = null;
 
 chrome.action.onClicked.addListener(async (tab) => {
   try {
@@ -13,9 +56,9 @@ chrome.action.onClicked.addListener(async (tab) => {
     }
 
     await ensureContentScript(tab.id);
-    const response = await chrome.tabs.sendMessage(tab.id, {
+    const response = (await chrome.tabs.sendMessage(tab.id, {
       type: "YT_TRANSLATE_TOGGLE",
-    });
+    })) as ExtensionResponse | undefined;
     if (!response?.ok) {
       throw new Error(response?.error ?? "content script did not toggle translation");
     }
@@ -23,16 +66,16 @@ chrome.action.onClicked.addListener(async (tab) => {
   } catch (error) {
     console.error("[background] action failed", error);
     await setBadge("ERR", "#b91c1c");
-    if (tab.id) await notifyTab(tab.id, "error", error.message);
+    if (tab.id) await notifyTab(tab.id, "error", errorMessage(error));
   }
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  void handleRuntimeMessage(message, sender)
+  void handleRuntimeMessage(message as RuntimeMessage | undefined, sender)
     .then((response) => sendResponse(response ?? { ok: true }))
     .catch((error) => {
       console.error("[background] runtime message failed", error);
-      sendResponse({ ok: false, error: error.message });
+      sendResponse({ ok: false, error: errorMessage(error) });
     });
   return true;
 });
@@ -43,29 +86,27 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   }
 });
 
-async function startTab(tab) {
+async function startTab(tab: chrome.tabs.Tab & { id: number }) {
   await setBadge("...", "#2563eb");
   await ensureContentScript(tab.id);
   await notifyTab(tab.id, "status", "タブ音声を取得しています");
   await ensureOffscreenDocument();
 
-  const streamId = await chrome.tabCapture.getMediaStreamId({
-    targetTabId: tab.id,
-  });
+  const streamId = await getMediaStreamId(tab.id);
 
   sessionsByTab.set(tab.id, {
     startedAt: Date.now(),
     title: tab.title ?? "YouTube",
   });
 
-  const response = await chrome.runtime.sendMessage({
+  const response = (await chrome.runtime.sendMessage({
     target: "offscreen",
     type: "START_TRANSLATION",
     tabId: tab.id,
     streamId,
     sessionEndpoint: SESSION_ENDPOINT,
     targetLanguage: TARGET_LANGUAGE,
-  });
+  })) as ExtensionResponse | undefined;
 
   if (!response?.ok) {
     sessionsByTab.delete(tab.id);
@@ -79,7 +120,7 @@ async function startTab(tab) {
   });
 }
 
-async function stopTab(tabId, reason) {
+async function stopTab(tabId: number, reason: string) {
   sessionsByTab.delete(tabId);
   await chrome.runtime.sendMessage({
     target: "offscreen",
@@ -95,7 +136,10 @@ async function stopTab(tabId, reason) {
   await setBadge("", "#4b5563");
 }
 
-async function handleRuntimeMessage(message, sender) {
+async function handleRuntimeMessage(
+  message: RuntimeMessage | undefined,
+  sender: chrome.runtime.MessageSender,
+): Promise<ExtensionResponse> {
   if (message?.type === "CREATE_TRANSLATION_ANSWER") {
     if (!sender.tab?.url || !isYouTubeUrl(sender.tab.url)) {
       throw new Error("YouTube tab is required");
@@ -136,7 +180,7 @@ async function handleRuntimeMessage(message, sender) {
   return { ok: true };
 }
 
-async function createTranslationAnswer(offerSdp) {
+async function createTranslationAnswer(offerSdp: string | undefined): Promise<ExtensionResponse> {
   if (!offerSdp) throw new Error("offer SDP is required");
 
   const sessionResponse = await fetch(SESSION_ENDPOINT, {
@@ -148,7 +192,10 @@ async function createTranslationAnswer(offerSdp) {
     throw new Error(`session server failed: ${sessionResponse.status} ${await sessionResponse.text()}`);
   }
 
-  const session = await sessionResponse.json();
+  const session = (await sessionResponse.json()) as {
+    client_secret?: { value?: string };
+    value?: string;
+  };
   const clientSecret = session?.client_secret?.value ?? session?.value;
   if (!clientSecret) throw new Error("session response did not include a client secret");
 
@@ -171,10 +218,10 @@ async function createTranslationAnswer(offerSdp) {
 
 async function ensureOffscreenDocument() {
   const offscreenUrl = chrome.runtime.getURL(OFFSCREEN_DOCUMENT_PATH);
-  const contexts = await chrome.runtime.getContexts({
-    contextTypes: ["OFFSCREEN_DOCUMENT"],
+  const contexts = (await chrome.runtime.getContexts({
+    contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
     documentUrls: [offscreenUrl],
-  });
+  })) as chrome.runtime.ExtensionContext[];
   if (contexts.length > 0) return;
 
   if (!creatingOffscreenDocument) {
@@ -189,7 +236,7 @@ async function ensureOffscreenDocument() {
   creatingOffscreenDocument = null;
 }
 
-async function ensureContentScript(tabId) {
+async function ensureContentScript(tabId: number) {
   try {
     await chrome.tabs.sendMessage(tabId, { type: "YT_TRANSLATE_PING" });
     return;
@@ -201,7 +248,7 @@ async function ensureContentScript(tabId) {
   }
 }
 
-async function notifyTab(tabId, kind, text) {
+async function notifyTab(tabId: number, kind: "status" | "error" | "stopped", text: string) {
   await chrome.tabs.sendMessage(tabId, {
     type: "YT_TRANSLATE_STATUS",
     kind,
@@ -209,7 +256,20 @@ async function notifyTab(tabId, kind, text) {
   });
 }
 
-function isYouTubeUrl(url) {
+async function getMediaStreamId(tabId: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    chrome.tabCapture.getMediaStreamId({ targetTabId: tabId }, (streamId) => {
+      const error = chrome.runtime.lastError;
+      if (error) {
+        reject(new Error(error.message));
+        return;
+      }
+      resolve(streamId);
+    });
+  });
+}
+
+function isYouTubeUrl(url: string) {
   try {
     const parsed = new URL(url);
     return parsed.hostname === "www.youtube.com" || parsed.hostname === "m.youtube.com";
@@ -218,7 +278,12 @@ function isYouTubeUrl(url) {
   }
 }
 
-async function setBadge(text, color) {
+async function setBadge(text: string, color: string) {
   await chrome.action.setBadgeText({ text });
   await chrome.action.setBadgeBackgroundColor({ color });
 }
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+})();

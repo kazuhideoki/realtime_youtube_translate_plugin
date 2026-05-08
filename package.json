@@ -4,7 +4,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "start": "node server/session-server.mjs",
-    "check": "node --check server/session-server.mjs && node --check extension/background.js && node --check extension/offscreen.js && node --check extension/content.js"
+    "build": "rm -rf dist && tsc -p tsconfig.extension.json && tsc -p tsconfig.server.json && mkdir -p dist/extension && cp extension/manifest.json extension/offscreen.html dist/extension/",
+    "start": "npm run build && node dist/server/session-server.mjs",
+    "check": "npm run build && node --check dist/server/session-server.mjs && node --check dist/extension/background.js && node --check dist/extension/offscreen.js && node --check dist/extension/content.js"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.0.303",
+    "@types/node": "^22.15.3",
+    "typescript": "^5.8.3"
   }
 }

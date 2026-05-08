@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { IncomingMessage, ServerResponse } from "node:http";
 
 loadEnv();
 
@@ -9,7 +10,14 @@ const PORT = Number(process.env.PORT ?? 8787);
 const MODEL = process.env.OPENAI_TRANSLATION_MODEL ?? "gpt-realtime-translate";
 const DEFAULT_TARGET_LANGUAGE = process.env.TARGET_LANGUAGE ?? "ja";
 
-function loadEnv() {
+type JsonPayload = Record<string, unknown>;
+
+type ClientSecretResult = {
+  status: number;
+  body: JsonPayload;
+};
+
+function loadEnv(): void {
   const envPath = resolve(process.cwd(), ".env");
   let contents = "";
   try {
@@ -35,7 +43,7 @@ function loadEnv() {
   }
 }
 
-function readBody(req) {
+function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolveBody, reject) => {
     let body = "";
     req.setEncoding("utf8");
@@ -50,7 +58,7 @@ function readBody(req) {
   });
 }
 
-function writeJson(res, statusCode, payload) {
+function writeJson(res: ServerResponse, statusCode: number, payload: JsonPayload): void {
   const body = JSON.stringify(payload);
   res.writeHead(statusCode, {
     "Access-Control-Allow-Origin": "*",
@@ -62,12 +70,15 @@ function writeJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function requestSafetyIdentifier(req) {
+function requestSafetyIdentifier(req: IncomingMessage): string {
   const remote = req.socket.remoteAddress ?? "local";
   return `local-extension-${Buffer.from(remote).toString("base64url").slice(0, 16)}`;
 }
 
-async function createClientSecret(req, targetLanguage) {
+async function createClientSecret(
+  req: IncomingMessage,
+  targetLanguage: string,
+): Promise<ClientSecretResult> {
   if (!process.env.OPENAI_API_KEY) {
     return {
       status: 500,
@@ -100,7 +111,7 @@ async function createClientSecret(req, targetLanguage) {
   );
 
   const text = await response.text();
-  let body;
+  let body: JsonPayload;
   try {
     body = JSON.parse(text);
   } catch {
@@ -130,7 +141,9 @@ const server = createServer(async (req, res) => {
 
     if (req.method === "POST" && url.pathname === "/session") {
       const rawBody = await readBody(req);
-      const parsed = rawBody ? JSON.parse(rawBody) : {};
+      const parsed = (rawBody ? JSON.parse(rawBody) : {}) as {
+        targetLanguage?: string;
+      };
       const targetLanguage = parsed.targetLanguage ?? DEFAULT_TARGET_LANGUAGE;
       const result = await createClientSecret(req, targetLanguage);
       writeJson(res, result.status, result.body);
@@ -139,7 +152,7 @@ const server = createServer(async (req, res) => {
 
     writeJson(res, 404, { error: "Not found" });
   } catch (error) {
-    writeJson(res, 500, { error: error.message });
+    writeJson(res, 500, { error: errorMessage(error) });
   }
 });
 
@@ -147,3 +160,7 @@ server.listen(PORT, HOST, () => {
   console.log(`Session server listening on http://${HOST}:${PORT}`);
   console.log(`Model=${MODEL} target=${DEFAULT_TARGET_LANGUAGE}`);
 });
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
